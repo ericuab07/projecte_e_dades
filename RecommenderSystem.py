@@ -4,8 +4,10 @@ RecommenderSystem.py : 2n lliurament - recomanació d'imatges amb vectors CLIP
 Fase 2: find_similar_images()      -> les k imatges més semblants a una de donada
 Fase 3: find_transition_prompts()  -> prompts que connecten dues imatges
 estructura: llistes paral·leles (posició -> nom, vector, signatura), diccionaris
-            (nom -> posició, nom -> veïns ja calculats) i una signatura binària
-            per imatge (un enter de 512 bits) per filtrar candidats molt de pressa.
+            (nom -> posició, nom -> veïns ja calculats), una signatura binària
+            per imatge (un enter de 512 bits) per filtrar candidats molt de pressa
+            i un graf de similitud amb llistes d'adjacència (Fase 3), que es
+            recorre amb Dijkstra i una cua de prioritat (heapq).
 
 Idea clau: els vectors es guarden amb llargada 1. Aleshores la distància euclidiana d
 i la similitud del cosinus van lligades (cos = 1 - d*d/2): com més a prop, més semblants.
@@ -17,6 +19,7 @@ import os
 import json
 import math
 import time
+import heapq
 from datetime import datetime
 from itertools import repeat
 
@@ -44,6 +47,7 @@ class RecommenderSystem:
     CANDIDATES = 500        # imatges que passen el filtre ràpid i es comparen de forma exacta
     STORED = 10             # veïns que deixem calculats per cada imatge a preprocess()
     TIME_BUDGET = 420       # segons màxims de preparació (el límit de Gradescope és 600)
+    THRESHOLD = 0.7         # Fase 3: dues imatges són veïnes al graf si el seu cosinus arriba aquí
 
     def __init__(self, vectors_path: str, image_data=None, image_id=None):
         self.start_time = time.time()
@@ -79,6 +83,7 @@ class RecommenderSystem:
         self.prompts = None             # posició -> prompt (només les imatges que en tenen)
         self.prompt_positions = None    # posicions de les imatges amb prompt...
         self.prompt_vectors = None      # ...i els seus vectors, en el mateix ordre
+        self.graph = {}                 # Fase 3: posició -> llista de (posició veïna, cost)
 
     def preprocess(self):
         # Tota la feina pesada es fa aquí (no puntua): després cada consulta és quasi immediata
@@ -90,6 +95,9 @@ class RecommenderSystem:
             if time.time() - self.start_time > self.TIME_BUDGET:
                 break       # màquina molt lenta: la resta es calcularà quan es demani
             self.neighbors[name] = self.nearest(position, self.STORED)
+
+        # Fase 3: deixem construït el graf de similitud
+        self.build_graph()
 
     def build_signatures(self):
         # Signatura d'una imatge: 1 bit per dimensió, que val 1 si el valor està per sobre
@@ -159,7 +167,7 @@ class RecommenderSystem:
         return gallery
 
     def load_prompts(self):
-        # Fase 3: apuntem quines imatges tenen prompt (només aquestes poden fer de pas intermedi)
+        # Fase 3: apuntem quines imatges tenen prompt (són els nodes del graf)
         if self.image_data is None:
             return
         self.prompts = {}
@@ -171,15 +179,96 @@ class RecommenderSystem:
         self.prompt_positions = list(self.prompts)
         self.prompt_vectors = [self.vectors[position] for position in self.prompt_positions]
 
+    def build_graph(self):
+        # Graf de similitud de la Fase 3:
+        #   nodes   = imatges amb prompt
+        #   arestes = parelles d'imatges amb cos >= THRESHOLD
+        #   cost    = 1 - cos (com més s'assemblen, més barat és passar de l'una a l'altra)
+        # Es guarda com a llistes d'adjacència [(cost, veïna), ...] ordenades de la més
+        # barata a la més cara. Cada parella d'imatges es mira un sol cop (i < j).
+        if self.prompts is None:
+            return
+        limit = math.sqrt(2 - 2 * self.THRESHOLD)       # cos >= llindar  <=>  distància <= limit
+        nodes = self.prompt_positions
+        vectors = self.prompt_vectors
+        graph = {node: [] for node in nodes}
+        for i, node in enumerate(nodes):
+            if time.time() - self.start_time > self.TIME_BUDGET:
+                return      # màquina molt lenta: les arestes es calcularan quan facin falta
+            edges = graph[node]
+            distances = map(math.dist, repeat(vectors[i]), vectors[i + 1:])
+            for other, distance in zip(nodes[i + 1:], distances):
+                if distance <= limit:
+                    cost = distance * distance / 2          # = 1 - cos
+                    edges.append((cost, other))
+                    graph[other].append((cost, node))
+        for edges in graph.values():
+            edges.sort()
+        self.graph = graph
+
+    def edges(self, position):
+        # Arestes que surten d'una imatge: [(cost, veïna), ...] de la més barata a la més cara
+        found = self.graph.get(position)
+        if found is None:
+            # No és al graf precalculat: les busquem ara i les guardem
+            limit = math.sqrt(2 - 2 * self.THRESHOLD)
+            distances = map(math.dist, repeat(self.vectors[position]), self.prompt_vectors)
+            found = []
+            for other, distance in zip(self.prompt_positions, distances):
+                if distance <= limit and other != position:
+                    found.append((distance * distance / 2, other))
+            found.sort()
+            self.graph[position] = found
+        return found
+
+    def shortest_path(self, start, end):
+        # Dijkstra amb cua de prioritat: camí de cost total mínim de start a end.
+        # Retorna la llista de posicions del camí, o None si no estan connectades.
+        last_step = {}
+        if end not in self.prompts:
+            # Destí sense prompt: no és cap node del graf, hi entrem amb aquestes arestes
+            last_step = {other: cost for cost, other in self.edges(end)}
+
+        cost_to = {start: 0.0}      # millor cost conegut fins a cada node
+        previous = {}               # node -> node anterior en el millor camí
+        closed = set()              # nodes que ja tenen el cost definitiu
+        best = math.inf             # cost del millor camí trobat fins ara cap al destí
+        heap = [(0.0, start)]
+        while heap:
+            cost, node = heapq.heappop(heap)
+            if node in closed:
+                continue
+            closed.add(node)
+            if node == end:
+                break
+            if node in last_step and cost + last_step[node] < best:
+                best = cost + last_step[node]
+                cost_to[end] = best
+                previous[end] = node
+                heapq.heappush(heap, (best, end))
+            for step, other in self.edges(node):
+                new_cost = cost + step
+                if new_cost >= best:
+                    break           # la resta d'arestes són més cares: ja no poden millorar el camí
+                if other not in cost_to or new_cost < cost_to[other]:
+                    cost_to[other] = new_cost
+                    previous[other] = node
+                    heapq.heappush(heap, (new_cost, other))
+                    if other == end:
+                        best = new_cost
+
+        if end not in closed:
+            return None
+        path = [end]
+        while path[-1] != start:
+            path.append(previous[path[-1]])
+        path.reverse()
+        return path
+
     def find_transition_prompts(self, uuid_1: str, uuid_2: str) -> list:
-        # FASE 3: camí de prompts [origen, pas intermedi, destí]
-        #
-        # Model: un graf on cada imatge és un node i anar de la imatge X a la Y costa
-        # 1 - cos(X, Y). El camí origen -> X -> destí més barat és el de la X que fa
-        # màxima  cos(origen, X) + cos(X, destí).
-        # Amb vectors de llargada 1, aquesta X és exactament la imatge més propera al
-        # PUNT MITJÀ entre origen i destí. Per tant n'hi ha prou amb una passada
-        # per les imatges (amb prompt) buscant la distància mínima.
+        # FASE 3: prompts del camí que va de la primera imatge a la segona.
+        # Cada pas salta a una imatge semblant a l'anterior (aresta del graf) i el camí
+        # triat és el de cost total mínim, és a dir, la transició més suau possible.
         if self.prompts is None:
             self.load_prompts()
         name_1 = self.to_name(uuid_1)
@@ -192,21 +281,9 @@ class RecommenderSystem:
         if start == end:
             return [self.prompts.get(start, "None")]
 
-        middle = tuple([(a + b) / 2 for a, b in zip(self.vectors[start], self.vectors[end])])
-        distances = map(math.dist, repeat(middle), self.prompt_vectors)
-
-        best = None
-        best_distance = None
-        for position, distance in zip(self.prompt_positions, distances):
-            if position == start or position == end:
-                continue
-            if best is None or distance < best_distance:
-                best = position
-                best_distance = distance
-
-        path = [start, end]
-        if best is not None:
-            path = [start, best, end]
+        path = self.shortest_path(start, end)
+        if path is None:
+            path = [start, end]         # no hi ha camí: només origen i destí
         return [self.prompts.get(position, "None") for position in path]
 
     def __str__(self):
