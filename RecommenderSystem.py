@@ -7,7 +7,7 @@ estructura: llistes paral·leles (posició -> nom, vector, signatura), diccionar
             (nom -> posició, nom -> veïns ja calculats), una signatura binària
             per imatge (un enter de 512 bits) per filtrar candidats molt de pressa
             i un graf de similitud amb llistes d'adjacència (Fase 3), que es
-            recorre amb Dijkstra i una cua de prioritat (heapq).
+            recorre amb Dijkstra bidireccional i cues de prioritat (heapq).
 
 Idea clau: els vectors es guarden amb llargada 1. Aleshores la distància euclidiana d
 i la similitud del cosinus van lligades (cos = 1 - d*d/2): com més a prop, més semblants.
@@ -83,7 +83,7 @@ class RecommenderSystem:
         self.prompts = None             # posició -> prompt (només les imatges que en tenen)
         self.prompt_positions = None    # posicions de les imatges amb prompt...
         self.prompt_vectors = None      # ...i els seus vectors, en el mateix ordre
-        self.graph = {}                 # Fase 3: posició -> llista de (posició veïna, cost)
+        self.graph = {}                 # Fase 3: posició -> llista de (cost, posició veïna), ordenada
 
     def preprocess(self):
         # Tota la feina pesada es fa aquí (no puntua): després cada consulta és quasi immediata
@@ -184,8 +184,8 @@ class RecommenderSystem:
         #   nodes   = imatges amb prompt
         #   arestes = parelles d'imatges amb cos >= THRESHOLD
         #   cost    = 1 - cos (com més s'assemblen, més barat és passar de l'una a l'altra)
-        # Es guarda com a llistes d'adjacència [(cost, veïna), ...] ordenades de la més
-        # barata a la més cara. Cada parella d'imatges es mira un sol cop (i < j).
+        # graph[node] = llista [(cost, veïna), ...] ordenada de la més barata a la més cara.
+        # Cada parella d'imatges es mira un sol cop (i < j).
         if self.prompts is None:
             return
         limit = math.sqrt(2 - 2 * self.THRESHOLD)       # cos >= llindar  <=>  distància <= limit
@@ -222,47 +222,71 @@ class RecommenderSystem:
         return found
 
     def shortest_path(self, start, end):
-        # Dijkstra amb cua de prioritat: camí de cost total mínim de start a end.
+        # Dijkstra bidireccional: camí de cost total mínim de start a end.
+        # Fem dues cerques alhora, una des de l'origen (0) i una des del destí (1); el graf
+        # no és dirigit, o sigui que totes dues fan servir les mateixes arestes. Quan una
+        # cerca arriba a un node on l'altra ja ha arribat tenim un camí complet, i ens
+        # quedem el més barat ('best'). Acabem quan cap camí nou el pot millorar.
         # Retorna la llista de posicions del camí, o None si no estan connectades.
-        last_step = {}
-        if end not in self.prompts:
-            # Destí sense prompt: no és cap node del graf, hi entrem amb aquestes arestes
-            last_step = {other: cost for cost, other in self.edges(end)}
+        size = len(self.vectors)
+        costs = ([math.inf] * size, [math.inf] * size)      # millor cost conegut des de cada extrem
+        previous = ([None] * size, [None] * size)           # node anterior cap a cada extrem
+        costs[0][start] = 0.0
+        costs[1][end] = 0.0
+        heaps = ([(0.0, start)], [(0.0, end)])              # nodes pendents de cada cerca
+        best = math.inf             # cost del millor camí complet trobat fins ara
+        meeting = None              # node on s'ajunten les dues meitats d'aquest camí
 
-        cost_to = {start: 0.0}      # millor cost conegut fins a cada node
-        previous = {}               # node -> node anterior en el millor camí
-        closed = set()              # nodes que ja tenen el cost definitiu
-        best = math.inf             # cost del millor camí trobat fins ara cap al destí
-        heap = [(0.0, start)]
-        while heap:
+        while heaps[0] and heaps[1]:
+            top_0 = heaps[0][0][0]
+            top_1 = heaps[1][0][0]
+            if top_0 + top_1 >= best:
+                break               # qualsevol camí nou costaria com a mínim top_0 + top_1
+            # Avança la cerca que té menys nodes pendents (és la que té menys feina)
+            if len(heaps[0]) <= len(heaps[1]):
+                side = 0
+                other_top = top_1
+            else:
+                side = 1
+                other_top = top_0
+            heap = heaps[side]
             cost, node = heapq.heappop(heap)
-            if node in closed:
-                continue
-            closed.add(node)
-            if node == end:
-                break
-            if node in last_step and cost + last_step[node] < best:
-                best = cost + last_step[node]
-                cost_to[end] = best
-                previous[end] = node
-                heapq.heappush(heap, (best, end))
+            cost_to = costs[side]
+            if cost > cost_to[node]:
+                continue            # entrada antiga: ja hi havíem arribat amb menys cost
+            before = previous[side]
+            other_costs = costs[1 - side]
+
+            # A l'altra cerca li falta com a mínim 'margin' per arribar a un node que encara
+            # no ha tancat: una aresta només pot servir si  cost + aresta + margin < best
+            margin = other_top
+            if node == start or node == end:
+                margin = 0.0        # des d'un extrem es miren totes les arestes que poden millorar 'best'
+            limit = best - margin
             for step, other in self.edges(node):
                 new_cost = cost + step
-                if new_cost >= best:
-                    break           # la resta d'arestes són més cares: ja no poden millorar el camí
-                if other not in cost_to or new_cost < cost_to[other]:
+                if new_cost >= limit:
+                    break           # les arestes següents són més cares: tampoc serviran
+                if new_cost < cost_to[other]:
                     cost_to[other] = new_cost
-                    previous[other] = node
-                    heapq.heappush(heap, (new_cost, other))
-                    if other == end:
-                        best = new_cost
+                    before[other] = node
+                    rest = other_costs[other]       # cost conegut des de 'other' fins a l'altre extrem
+                    if new_cost + rest < best:
+                        best = new_cost + rest      # les dues cerques es troben: camí complet
+                        meeting = other
+                        limit = best - margin
+                    if rest >= other_top:           # si l'altra cerca ja l'ha tancat, no cal seguir per aquí
+                        heapq.heappush(heap, (new_cost, other))
 
-        if end not in closed:
+        if meeting is None:
             return None
-        path = [end]
+        # Camí = (origen ... meeting) + (meeting ... destí)
+        path = [meeting]
         while path[-1] != start:
-            path.append(previous[path[-1]])
+            path.append(previous[0][path[-1]])
         path.reverse()
+        while path[-1] != end:
+            path.append(previous[1][path[-1]])
         return path
 
     def find_transition_prompts(self, uuid_1: str, uuid_2: str) -> list:
