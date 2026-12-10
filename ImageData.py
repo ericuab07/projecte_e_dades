@@ -3,12 +3,17 @@
 ImageData.py : Func3 - metadades de les imatges
 Per cada UUID guardem un diccionari amb el path, les dimensions i les metadades.
 Tot són Strings i "None" vol dir "camp buit".
-estructura: diccionari de diccionaris
+estructura: diccionari de diccionaris + índex invertit de subcadenes del prompt (diccionari de llistes)
 """
 
 import os
+import re
 import cfg
-from PIL import Image
+
+try:
+    from PIL import Image
+except ImportError:
+    Image = None        # sense Pillow llegim el PNG amb les funcions de cfg
 
 
 class ImageData:
@@ -25,11 +30,23 @@ class ImageData:
         "created_date": ["created_date", "created", "date"],
     }
 
+    # Una "paraula" del prompt és un tros seguit de lletres i xifres (ex: "artstation", "4k")
+    WORD = re.compile("[A-Za-z0-9]+")
+    MAX_SUB = 32        # llargada màxima de les subcadenes que guardem a l'índex
+
     def __init__(self):
         self.images = {}        # uuid -> diccionari amb les dades de la imatge
 
+        # Índex invertit per a les cerques de prompt (Fase 1 del 2n lliurament):
+        #   subcadena d'una paraula -> llista dels UUID que la tenen al prompt
+        #   ex: "art" -> [totes les imatges amb "art", "artstation", "party"...]
+        # S'actualitza cada cop que es carreguen les metadades d'una imatge.
+        self.prompt_index = {}
+
     def add_image(self, uuid, file):
         # Només guardem el path. Les metadades queden buides ("None")
+        if uuid in self.images:
+            self.remove_image(uuid)     # si ja hi era, la traiem també de l'índex
         self.images[uuid] = {
             "file": file, "width": -1, "height": -1,
             "prompt": "None", "seed": "None", "cfg_scale": "None", "steps": "None",
@@ -38,7 +55,40 @@ class ImageData:
 
     def remove_image(self, uuid):
         if uuid in self.images:
+            self.unindex_prompt(uuid, self.images[uuid]["prompt"])
             del self.images[uuid]
+
+    def word_substrings(self, prompt):
+        # Funció auxiliar: totes les subcadenes (fins a MAX_SUB lletres) de totes les
+        # paraules d'un prompt, sense repetir.  ex: "a cat" -> {"a", "c", "ca", "cat", "at", "t"}
+        substrings = set()
+        for word in set(self.WORD.findall(prompt)):
+            n = len(word)
+            for start in range(n):
+                for end in range(start + 1, min(n, start + self.MAX_SUB) + 1):
+                    substrings.add(word[start:end])
+        return substrings
+
+    def index_prompt(self, uuid, prompt):
+        # Afegeix la imatge a la llista de cada subcadena del seu prompt
+        if prompt == "None":
+            return
+        index = self.prompt_index
+        for sub in self.word_substrings(prompt):
+            if sub in index:
+                index[sub].append(uuid)
+            else:
+                index[sub] = [uuid]
+
+    def unindex_prompt(self, uuid, prompt):
+        # Treu la imatge de l'índex (quan s'esborra o quan li canvia el prompt)
+        if prompt == "None":
+            return
+        index = self.prompt_index
+        for sub in self.word_substrings(prompt):
+            index[sub].remove(uuid)
+            if len(index[sub]) == 0:
+                del index[sub]
 
     def find_path(self, file):
         # Funció auxiliar: busca l'arxiu al disc i en retorna el path complet
@@ -74,7 +124,10 @@ class ImageData:
         if reader is not None:
             raw = reader(path)              # si cfg ja sap llegir-les, la fem servir
 
-        if not raw:
+        if raw is None and Image is None:
+            raise IOError("no és un PNG vàlid")
+
+        if not raw and Image is not None:
             # Si no, llegim nosaltres els "text chunks" del PNG
             img = Image.open(path)
             raw = {}
@@ -103,14 +156,20 @@ class ImageData:
 
         try:
             metadata = self.read_metadata(path)
-            img = Image.open(path)
-            width, height = img.size
-            img.close()
+            if Image is not None:
+                img = Image.open(path)
+                width, height = img.size
+                img.close()
+            else:
+                width, height = cfg.get_png_dimensions(path)
+                if width is None:
+                    raise IOError("no és un PNG vàlid")
         except Exception as error:
             print("ERROR: no es pot llegir", path, ":", error)
             return
 
         # Si un camp no hi és (o està buit), posem "None"
+        old_prompt = image["prompt"]
         for field, names in self.FIELDS.items():
             image[field] = "None"
             for name in names:
@@ -119,6 +178,11 @@ class ImageData:
                     break
         image["width"] = width
         image["height"] = height
+
+        # Mantenim l'índex de cerca al dia (només si el prompt ha canviat)
+        if image["prompt"] != old_prompt:
+            self.unindex_prompt(uuid, old_prompt)
+            self.index_prompt(uuid, image["prompt"])
 
     # ---- Funcions per consultar ----
     # Si el UUID no existeix, totes retornen None (com get_filename)
